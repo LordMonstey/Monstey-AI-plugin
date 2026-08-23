@@ -24,6 +24,14 @@ from .prompts import (
     build_xref_explorer_messages,
 )
 from .pseudodiff import local_pseudocode_diff, render_local_pseudocode_diff_text
+from .pseudocode_llm import (
+    build_pseudocode_chunk_messages,
+    deterministic_chunk_body,
+    extract_pseudocode_body,
+    pseudocode_result,
+    split_assembly_rows,
+    wrap_pseudocode,
+)
 from .schemas import extract_json_object, normalize_analysis, parse_json_object
 from .toolchain import toolchain_scout_context, toolchain_status
 from .trainer_intel import build_trainer_intel
@@ -678,6 +686,112 @@ class TestLLMWorker(QtCore.QThread):
         try:
             client = OpenAICompatClient(self.cfg)
             self.succeeded.emit(client.test())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class PseudocodeWorker(QtCore.QThread):
+    """Translate bounded IDA assembly with one small-context local LLM pass per chunk."""
+
+    succeeded = signal(dict, str)
+    failed = signal(str)
+    progress = signal(str)
+
+    def __init__(self, cfg: Any, context: Dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.context = context
+
+    def _progress(self, message: str) -> None:
+        try:
+            self.progress.emit(str(message))
+        except Exception:
+            pass
+
+    def run(self):
+        try:
+            rows = self.context.get("assembly")
+            rows = rows if isinstance(rows, list) else []
+            if not rows:
+                raise RuntimeError("No assembly instructions were captured from IDA")
+
+            active_cfg = self.cfg
+            if isinstance(self.cfg, PluginConfig):
+                active_cfg = replace(
+                    self.cfg,
+                    provider="local",
+                    temperature=0.0,
+                    agent_mode="Single",
+                    analysis_depth="Fast",
+                    auto_rename_after_analysis=False,
+                    auto_comment_after_analysis=False,
+                )
+            else:
+                try:
+                    active_cfg.provider = "local"
+                    active_cfg.temperature = 0.0
+                except Exception:
+                    pass
+
+            chunks = split_assembly_rows(rows)
+            if not chunks:
+                raise RuntimeError("Captured IDA region contains no decodable instruction rows")
+
+            client = OpenAICompatClient(active_cfg)
+            model = active_cfg.active_model() if hasattr(active_cfg, "active_model") else str(getattr(active_cfg, "model", "local"))
+            timeout = max(15, min(int(getattr(active_cfg, "analysis_timeout_seconds", 45)), 180))
+            max_tokens = max(700, min(int(getattr(active_cfg, "max_analysis_tokens", 1300)), 1800))
+            self._progress(
+                "pseudocode worker: %d instruction(s), %d chunk(s), local model=%s"
+                % (len(rows), len(chunks), model)
+            )
+
+            bodies = []
+            raw_outputs = []
+            warnings = []
+            llm_chunks = 0
+            fallback_chunks = 0
+            for index, chunk in enumerate(chunks):
+                self._progress(
+                    "translating chunk %d/%d (%d instructions)"
+                    % (index + 1, len(chunks), len(chunk))
+                )
+                try:
+                    raw = client.chat(
+                        build_pseudocode_chunk_messages(self.context, chunk, index, len(chunks)),
+                        max_tokens=max_tokens,
+                        json_mode=False,
+                        timeout=timeout,
+                    )
+                    body = extract_pseudocode_body(raw)
+                    bodies.append(body)
+                    raw_outputs.append(str(raw or ""))
+                    llm_chunks += 1
+                    self._progress("chunk %d/%d translated by local LLM" % (index + 1, len(chunks)))
+                except Exception as exc:
+                    fallback = deterministic_chunk_body(self.context, chunk)
+                    bodies.append(fallback)
+                    raw_outputs.append("")
+                    fallback_chunks += 1
+                    warning = "Chunk %d used deterministic fallback: %s" % (index + 1, str(exc)[:300])
+                    warnings.append(warning)
+                    self._progress(warning)
+
+            pseudo = wrap_pseudocode(self.context, bodies, chunks, model)
+            result = pseudocode_result(
+                self.context,
+                pseudo,
+                len(chunks),
+                llm_chunks,
+                fallback_chunks,
+                model,
+                warnings,
+            )
+            self._progress(
+                "pseudocode ready: local LLM chunks=%d, fallback chunks=%d"
+                % (llm_chunks, fallback_chunks)
+            )
+            self.succeeded.emit(result, "\n\n".join(raw_outputs))
         except Exception as exc:
             self.failed.emit(str(exc))
 

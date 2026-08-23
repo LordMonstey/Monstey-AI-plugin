@@ -9,7 +9,7 @@ from typing import Any, Dict
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
-DEFAULT_MODEL = "qwen3-coder:30b"
+DEFAULT_MODEL = "qwen2.5-coder:7b"
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_PROVIDER = "local"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -84,9 +84,9 @@ class PluginConfig:
     gemini_base_url: str = DEFAULT_GEMINI_BASE_URL
     gemini_model: str = DEFAULT_GEMINI_MODEL
     gemini_api_key: str = ""
-    temperature: float = 0.1
+    temperature: float = 0.0
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
-    analysis_timeout_seconds: int = 45
+    analysis_timeout_seconds: int = 90
     analysis_profile: str = "Trainer / Modding"
     engine_profile: str = "Auto"
     max_asm_lines: int = 140
@@ -98,12 +98,12 @@ class PluginConfig:
     analysis_depth: str = "Fast"
     agent_mode: str = "Single"
     max_analysis_tokens: int = 1300
-    auto_rename_after_analysis: bool = True
-    auto_comment_after_analysis: bool = True
-    auto_toolchain_scouts: bool = True
-    show_verbal_summary_popup: bool = True
+    auto_rename_after_analysis: bool = False
+    auto_comment_after_analysis: bool = False
+    auto_toolchain_scouts: bool = False
+    show_verbal_summary_popup: bool = False
     verbal_summary_language: str = "English"
-    enable_game_research: bool = True
+    enable_game_research: bool = False
     enable_global_string_scan: bool = False
     game_research_ttl_days: int = 14
 
@@ -114,10 +114,8 @@ class PluginConfig:
         for key in asdict(cfg).keys():
             if key in data:
                 setattr(cfg, key, data[key])
-        cfg.temperature = as_float(cfg.temperature, defaults.temperature)
-        cfg.provider = str(cfg.provider or DEFAULT_PROVIDER).strip().lower()
-        if cfg.provider not in ("local", "gemini"):
-            cfg.provider = DEFAULT_PROVIDER
+        cfg.temperature = 0.0
+        cfg.provider = DEFAULT_PROVIDER
         cfg.timeout_seconds = as_int(cfg.timeout_seconds, defaults.timeout_seconds)
         cfg.analysis_timeout_seconds = as_int(cfg.analysis_timeout_seconds, defaults.analysis_timeout_seconds)
         cfg.analysis_profile = str(cfg.analysis_profile or defaults.analysis_profile).strip()
@@ -136,18 +134,16 @@ class PluginConfig:
         cfg.analysis_depth = str(cfg.analysis_depth or "Fast").strip().title()
         if cfg.analysis_depth not in ("Fast", "Balanced", "Deep"):
             cfg.analysis_depth = "Fast"
-        cfg.agent_mode = str(cfg.agent_mode or "Single").strip().title()
-        if cfg.agent_mode not in ("Single", "Duo", "Council"):
-            cfg.agent_mode = "Single"
+        cfg.agent_mode = "Single"
         cfg.max_analysis_tokens = as_int(cfg.max_analysis_tokens, defaults.max_analysis_tokens)
-        cfg.auto_rename_after_analysis = as_bool(cfg.auto_rename_after_analysis)
-        cfg.auto_comment_after_analysis = as_bool(cfg.auto_comment_after_analysis)
-        cfg.auto_toolchain_scouts = as_bool(cfg.auto_toolchain_scouts)
-        cfg.show_verbal_summary_popup = as_bool(cfg.show_verbal_summary_popup)
+        cfg.auto_rename_after_analysis = False
+        cfg.auto_comment_after_analysis = False
+        cfg.auto_toolchain_scouts = False
+        cfg.show_verbal_summary_popup = False
         cfg.verbal_summary_language = str(cfg.verbal_summary_language or "English").strip().title()
         if cfg.verbal_summary_language not in ("English", "French"):
             cfg.verbal_summary_language = "English"
-        cfg.enable_game_research = as_bool(cfg.enable_game_research)
+        cfg.enable_game_research = False
         cfg.enable_global_string_scan = as_bool(cfg.enable_global_string_scan)
         cfg.game_research_ttl_days = as_int(cfg.game_research_ttl_days, defaults.game_research_ttl_days)
         return cfg

@@ -1312,7 +1312,11 @@ def attach_pseudocode_focus(pseudocode: Dict[str, Any], nav: Dict[str, Any]) -> 
     }
 
 
-def collect_context(force_asm: bool = False, cfg: Any = None) -> Dict[str, Any]:
+def collect_context(
+    force_asm: bool = False,
+    cfg: Any = None,
+    translation_only: bool = False,
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
     timings: Dict[str, float] = {}
 
@@ -1400,14 +1404,22 @@ def collect_context(force_asm: bool = False, cfg: Any = None) -> Dict[str, Any]:
     mark("assembly", t)
     t = time.perf_counter()
     xrefs = (
-        data_xrefs_context(data_artifact, max_items=max_xref_items)
+        {
+            "callers": [],
+            "callees": [],
+            "data_refs": [],
+            "strings": [],
+            "policy": "omitted for mechanical pseudocode translation",
+        }
+        if translation_only
+        else data_xrefs_context(data_artifact, max_items=max_xref_items)
         if data_focus
         else xrefs_context(int(func.start_ea) if func else start, start, end, max_items=max_xref_items)
     )
     mark("xrefs", t)
     func_start = int(func.start_ea) if func else start
     t = time.perf_counter()
-    if max_xref_expansion_items > 0:
+    if not translation_only and max_xref_expansion_items > 0:
         xref_expansion = xref_expansion_context(
             func_start,
             xrefs,
@@ -1422,7 +1434,7 @@ def collect_context(force_asm: bool = False, cfg: Any = None) -> Dict[str, Any]:
         }
     mark("xref_expansion", t)
     t = time.perf_counter()
-    comments = comments_context(start, end)
+    comments = [] if translation_only else comments_context(start, end)
     mark("comments", t)
     mode = "data" if data_focus else "pseudocode" if pseudocode.get("available") else "asm_fallback"
     t = time.perf_counter()
@@ -1430,11 +1442,11 @@ def collect_context(force_asm: bool = False, cfg: Any = None) -> Dict[str, Any]:
     mark("focus_context", t)
     t = time.perf_counter()
     db_context = database_context()
-    game_context = collect_game_context(db_context, cfg, xrefs.get("strings", []))
+    game_context = {} if translation_only else collect_game_context(db_context, cfg, xrefs.get("strings", []))
     mark("game_context", t)
     t = time.perf_counter()
-    semantic_cues = collect_semantic_cues(pseudocode, asm, xrefs)
-    if data_focus:
+    semantic_cues = {} if translation_only else collect_semantic_cues(pseudocode, asm, xrefs)
+    if data_focus and not translation_only:
         semantic_cues["data_artifact"] = data_artifact or {}
         semantic_cues["bitstream_or_structured_reader_likelihood"] = "none"
         if data_artifact and data_artifact.get("kind") == "ascii_string" and data_artifact.get("value"):
@@ -1456,12 +1468,13 @@ def collect_context(force_asm: bool = False, cfg: Any = None) -> Dict[str, Any]:
 
     t = time.perf_counter()
     names = [func_name] + [item.get("name", "") for item in xrefs.get("callees", [])]
-    hints = simple_engine_hints(xrefs.get("strings", []), xrefs.get("callees", []), names)
+    hints = [] if translation_only else simple_engine_hints(xrefs.get("strings", []), xrefs.get("callees", []), names)
     mark("engine_hints", t)
     timings["total_context"] = round(time.perf_counter() - t0, 3)
 
     context = {
         "mode": mode,
+        "translation_only": bool(translation_only),
         "requested_analysis_profile": getattr(cfg, "analysis_profile", "Trainer / Modding"),
         "analysis_profile": getattr(cfg, "analysis_profile", "Trainer / Modding"),
         "region_kind": region_kind,

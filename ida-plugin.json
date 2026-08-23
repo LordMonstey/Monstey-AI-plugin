@@ -4,14 +4,14 @@
   "plugin": {
     "name": "MonsteyAI-IDA-plugin",
     "entryPoint": "idalocalgameai_plugin.py",
-    "version": "0.3.23",
+    "version": "0.5.0",
     "idaVersions": [
       "9.0"
     ],
     "platforms": [
       "windows-x86_64"
     ],
-    "description": "Local-first AI assistant for IDA Pro and Hex-Rays, focused on game-modding reverse engineering and non-decompilable assembly regions.",
+    "description": "Local-LLM assembly-to-pseudocode workspace for IDA Pro, focused on regions Hex-Rays cannot decompile.",
     "license": "MIT",
     "categories": [
       "api-scripting-and-automation",
@@ -19,12 +19,12 @@
     ],
     "keywords": [
       "local-llm",
-      "game-modding",
+      "pseudocode",
       "hex-rays",
       "idapython",
       "reverse-engineering",
       "ollama",
-      "assembly-analysis"
+      "assembly-translation"
     ],
     "urls": {
       "repository": "https://github.com/LordMonstey/MonsteyAI-IDA-plugin"

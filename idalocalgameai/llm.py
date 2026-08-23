@@ -96,8 +96,8 @@ class OpenAICompatClient:
         seconds = int(timeout or self.cfg.timeout_seconds)
         return (
             "Local model '%s' timed out after %ds at %s. "
-            "For quick ASM/function triage use Fast/Balanced with qwen2.5-coder:7b/14b, "
-            "or raise Analysis timeout / use Deep when you really need the heavy model."
+            "Use a smaller local coder model, narrow the IDA selection, or raise the per-chunk timeout. "
+            "The pseudocode converter will keep completed chunks and use deterministic fallback for this chunk."
             % (self.cfg.active_model(), seconds, self.cfg.active_base_url())
         )
 

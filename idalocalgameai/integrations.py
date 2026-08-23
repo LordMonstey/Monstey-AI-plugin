@@ -335,7 +335,8 @@ def build_signature_scout_text(context: Dict[str, Any]) -> str:
     ctx = _as_dict(context)
     start = ctx.get("start_ea") or ctx.get("current_ea") or ""
     function_name = _clean(ctx.get("function_name") or "unknown", 120)
-    asm_lines = _as_list(_as_dict(ctx.get("assembly")).get("lines"))
+    assembly = ctx.get("assembly")
+    asm_lines = _as_list(_as_dict(assembly).get("lines")) if isinstance(assembly, dict) else _as_list(assembly)
     xrefs = _as_dict(ctx.get("xrefs"))
     semantic = _as_dict(ctx.get("semantic_cues"))
     text_lines = []
@@ -343,7 +344,7 @@ def build_signature_scout_text(context: Dict[str, Any]) -> str:
 
     for item in asm_lines[:180]:
         item = _as_dict(item)
-        text = str(item.get("text") or "")
+        text = str(item.get("text") or item.get("disasm") or "")
         text_lines.append(re.sub(r"0x[0-9A-Fa-f]+", "0xADDR", text))
         match = re.search(r"\b([a-z][a-z0-9]{1,8})\b", text.lower())
         if match:

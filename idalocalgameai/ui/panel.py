@@ -7,7 +7,6 @@ import json
 import os
 import re
 import time
-import traceback
 from typing import Any, Dict, Optional
 
 import ida_kernwin
@@ -68,6 +67,7 @@ from ..workers import (
     ActionWorker,
     LLMWorker,
     PseudoDiffWorker,
+    PseudocodeWorker,
     TestLLMWorker,
     ToolchainWorker,
     ensure_function_questions,
@@ -450,6 +450,33 @@ class MonsteyIDBHooks(IDB_HOOKS_BASE):
         return 0
 
 
+class PseudocodeHighlighter(QtGui.QSyntaxHighlighter):
+    """Compact pseudo-C coloring for the generated IDA workspace."""
+
+    def __init__(self, document):
+        super().__init__(document)
+        self.rules = []
+        for pattern, color, bold in (
+            (r"\b(?:if|else|for|while|do|switch|case|default|goto|return|break|continue)\b", "#7fc8ff", True),
+            (r"\b(?:void|bool|char|short|int|long|float|double|signed|unsigned|__int64|__fastcall|uintptr_t)\b", "#d2b6ff", True),
+            (r"\b0x[0-9A-Fa-f]+\b|\b\d+(?:\.\d+)?\b", "#ffcf6e", False),
+            (r"\bMEM(?:8|16|32|64|128|256|512|\?)\b", "#98f0df", True),
+            (r"//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/", "#7f8994", False),
+        ):
+            fmt = QtGui.QTextCharFormat()
+            fmt.setForeground(QtGui.QColor(color))
+            if bold:
+                fmt.setFontWeight(QtGui.QFont.Bold)
+            self.rules.append((QtCore.QRegularExpression(pattern), fmt))
+
+    def highlightBlock(self, text: str) -> None:
+        for expression, fmt in self.rules:
+            iterator = expression.globalMatch(text)
+            while iterator.hasNext():
+                match = iterator.next()
+                self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
+
+
 class MainWidget(QtWidgets.QWidget):
     def __init__(self, parent=None, headless: bool = False):
         super().__init__(parent)
@@ -463,6 +490,7 @@ class MainWidget(QtWidgets.QWidget):
         self.rebuild_context: Optional[Dict[str, Any]] = None
         self.rebuild_result: Optional[Dict[str, Any]] = None
         self.worker = None
+        self.pseudocode_worker = None
         self.analysis_run_id = 0
         self.analysis_log_active = False
         self.analysis_log_lines = []
@@ -486,12 +514,7 @@ class MainWidget(QtWidgets.QWidget):
         self.debug_dialog = None
         self.trainer_radar_dialog = None
         self.verbal_summary_dialog = None
-        self.idb_hooks = MonsteyIDBHooks(self)
-        try:
-            self.idb_hooks.hook()
-        except Exception as exc:
-            info("IDB rename hook unavailable: %s" % exc)
-            self.idb_hooks = None
+        self.idb_hooks = None
         self.last_summary_text = ""
         self.test_worker = None
         self.action_worker = None
@@ -511,7 +534,6 @@ class MainWidget(QtWidgets.QWidget):
         self._load_dump_context_into_ui()
         self._load_external_evidence_into_ui()
         self._refresh_game_map()
-        self._refresh_review_queue()
         self._set_status("Ready", ok=True)
         self.made_overlay = MonsteyMadeOverlay(self)
         self.made_overlay.hide()
@@ -544,7 +566,7 @@ class MainWidget(QtWidgets.QWidget):
         self.automation_label = QtWidgets.QLabel("")
         self.automation_label.setTextFormat(QtCore.Qt.PlainText)
         self.automation_label.setStyleSheet("color:#9af2b2; font-weight:600;")
-        self.automation_label.setToolTip("Shows which automatic IDA apply actions are enabled.")
+        self.automation_label.setToolTip("Pseudocode-only mode: local LLM, no semantic analysis, no rename.")
         self.status_label = QtWidgets.QLabel("")
         self.status_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         header.addWidget(title, 1)
@@ -557,7 +579,7 @@ class MainWidget(QtWidgets.QWidget):
         focus_row.setSpacing(6)
         self.focus_indicator_label = QtWidgets.QLabel("AI focus: none")
         self.focus_indicator_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self.focus_indicator_label.setToolTip("Live IDA focus used by Analyze buttons. Hover/click in IDA to move it.")
+        self.focus_indicator_label.setToolTip("Live IDA focus used by the pseudocode converter. Hover/click in IDA to move it.")
         self.focus_indicator_label.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.focus_highlight_check = QtWidgets.QCheckBox("Highlight in IDA")
         self.focus_highlight_check.setChecked(True)
@@ -578,40 +600,27 @@ class MainWidget(QtWidgets.QWidget):
         root.addLayout(focus_row)
 
         controls = QtWidgets.QHBoxLayout()
-        self.btn_analyze_func = QtWidgets.QPushButton("Analyze Focus Function")
-        self.btn_analyze_asm = QtWidgets.QPushButton("Analyze Focus ASM/Red")
-        self.btn_rebuild_pseudo = QtWidgets.QPushButton("Rebuild ASM -> Pseudo")
-        self.btn_quick_local = QtWidgets.QPushButton("Quick Local Pass")
+        self.btn_convert_pseudo = QtWidgets.QPushButton("Convert Focus ASM/Red -> Pseudocode")
         self.btn_preview_focus = QtWidgets.QPushButton("Preview Focus")
-        self.btn_test_llm = QtWidgets.QPushButton("Test LLM")
-        self.btn_analyze_func.setToolTip("Uses the recent mouse hover/click, pseudocode cursor, view cursor, then screen EA.")
-        self.btn_analyze_asm.setToolTip("Uses selection when available, otherwise the focused function or a local window around the focused address.")
-        self.btn_rebuild_pseudo.setToolTip("Capture selected/focused ASM or red code and build an approximate pseudo-C view before AI analysis.")
-        self.btn_quick_local.setToolTip("No LLM call. Uses local IDA semantic cues for a fast trainer/mapping pass.")
+        self.btn_test_llm = QtWidgets.QPushButton("Test Local LLM")
+        self.btn_convert_pseudo.setToolTip(
+            "Uses the current selection, focused function, or bounded red-code window. "
+            "The local LLM translates instructions mechanically and never renames the IDB."
+        )
         self.btn_preview_focus.setToolTip("Shows the current navigation snapshot without calling the LLM.")
-        self.btn_analyze_func.clicked.connect(lambda checked=False: self._start_analysis_safely(force_asm=False))
-        self.btn_analyze_asm.clicked.connect(lambda checked=False: self._start_analysis_safely(force_asm=True))
-        self.btn_rebuild_pseudo.clicked.connect(self._capture_asm_reconstruction)
-        self.btn_quick_local.clicked.connect(lambda checked=False: self._start_analysis_safely(force_asm=True, local_only=True))
+        self.btn_convert_pseudo.clicked.connect(self._generate_pseudocode_with_llm)
         self.btn_preview_focus.clicked.connect(self._preview_focus)
         self.btn_test_llm.clicked.connect(self._test_llm)
-        controls.addWidget(self.btn_analyze_func)
-        controls.addWidget(self.btn_analyze_asm)
-        controls.addWidget(self.btn_rebuild_pseudo)
-        controls.addWidget(self.btn_quick_local)
+        controls.addWidget(self.btn_convert_pseudo, 2)
         controls.addWidget(self.btn_preview_focus)
         controls.addWidget(self.btn_test_llm)
         root.addLayout(controls)
 
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._build_function_tab(), "Function")
-        self.tabs.addTab(self._build_pseudo_rebuild_tab(), "Pseudo Rebuild")
-        self.tabs.addTab(self._build_review_queue_tab(), "Review Queue")
+        self.tabs.addTab(self._build_pseudo_rebuild_tab(), "Pseudocode")
         self.tabs.addTab(self._build_dump_context_tab(), "Dump Context")
         self.tabs.addTab(self._build_external_evidence_tab(), "Evidence Sources")
         self.tabs.addTab(self._build_integrations_tab(), "Integrations")
-        self.tabs.addTab(self._build_action_tab(), "Action Lab")
-        self.tabs.addTab(self._build_feedback_tab(), "Feedback")
         self.tabs.addTab(self._build_pseudodiff_tab(), "Pseudo Diff")
         self.tabs.addTab(self._build_game_map_tab(), "Process Map")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
@@ -745,7 +754,7 @@ class MainWidget(QtWidgets.QWidget):
         header_layout = QtWidgets.QHBoxLayout(header)
         header_layout.setContentsMargins(9, 7, 9, 7)
         self.pseudo_rebuild_status_label = QtWidgets.QLabel(
-            "Capture selected or focused ASM/red code to build approximate pseudo-C."
+            "Select instructions or focus a red/non-decompilable function, then run the local converter."
         )
         self.pseudo_rebuild_status_label.setTextFormat(QtCore.Qt.PlainText)
         self.pseudo_rebuild_status_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -758,23 +767,17 @@ class MainWidget(QtWidgets.QWidget):
         layout.addWidget(header)
 
         toolbar = QtWidgets.QHBoxLayout()
-        self.btn_pseudo_rebuild_capture = QtWidgets.QPushButton("Capture ASM/Red -> Pseudo")
-        self.btn_pseudo_rebuild_analyze = QtWidgets.QPushButton("Analyze Generated Pseudo")
-        self.btn_pseudo_rebuild_local = QtWidgets.QPushButton("Quick Local Pass")
+        self.btn_pseudo_rebuild_generate = QtWidgets.QPushButton("Generate with Local LLM")
+        self.btn_pseudo_rebuild_local = QtWidgets.QPushButton("Deterministic Fallback")
         self.btn_pseudo_rebuild_copy = QtWidgets.QPushButton("Copy Pseudocode")
-        self.btn_pseudo_rebuild_capture.setToolTip("Collect the current selection/focus from IDA and rebuild approximate pseudo-C from its assembly rows.")
-        self.btn_pseudo_rebuild_analyze.setToolTip("Send this generated pseudo-C plus original ASM evidence to the selected LLM provider.")
-        self.btn_pseudo_rebuild_local.setToolTip("Analyze the generated pseudo-C with the local deterministic pass only.")
+        self.btn_pseudo_rebuild_generate.setToolTip("Capture bounded ASM from IDA and translate it in small chunks with the configured local model.")
+        self.btn_pseudo_rebuild_local.setToolTip("Build immediate mechanical pseudo-C without calling the model.")
         self.btn_pseudo_rebuild_copy.setToolTip("Copy the generated pseudo-C to clipboard.")
-        self.btn_pseudo_rebuild_capture.clicked.connect(self._capture_asm_reconstruction)
-        self.btn_pseudo_rebuild_analyze.clicked.connect(lambda checked=False: self._analyze_reconstructed_pseudocode(local_only=False))
-        self.btn_pseudo_rebuild_local.clicked.connect(lambda checked=False: self._analyze_reconstructed_pseudocode(local_only=True))
+        self.btn_pseudo_rebuild_generate.clicked.connect(self._generate_pseudocode_with_llm)
+        self.btn_pseudo_rebuild_local.clicked.connect(self._capture_asm_reconstruction)
         self.btn_pseudo_rebuild_copy.clicked.connect(self._copy_rebuild_pseudocode)
-        self.btn_pseudo_rebuild_analyze.setEnabled(False)
-        self.btn_pseudo_rebuild_local.setEnabled(False)
         self.btn_pseudo_rebuild_copy.setEnabled(False)
-        toolbar.addWidget(self.btn_pseudo_rebuild_capture)
-        toolbar.addWidget(self.btn_pseudo_rebuild_analyze)
+        toolbar.addWidget(self.btn_pseudo_rebuild_generate)
         toolbar.addWidget(self.btn_pseudo_rebuild_local)
         toolbar.addWidget(self.btn_pseudo_rebuild_copy)
         toolbar.addStretch(1)
@@ -794,16 +797,17 @@ class MainWidget(QtWidgets.QWidget):
         pseudo_panel = QtWidgets.QWidget()
         pseudo_layout = QtWidgets.QVBoxLayout(pseudo_panel)
         pseudo_layout.setContentsMargins(0, 0, 0, 0)
-        pseudo_label = QtWidgets.QLabel("Generated pseudo-C workspace")
+        pseudo_label = QtWidgets.QLabel("Generated pseudo-C inside IDA")
         pseudo_label.setStyleSheet("color:#9af2b2; font-weight:700;")
         self.pseudo_rebuild_edit = QtWidgets.QPlainTextEdit()
         self.pseudo_rebuild_edit.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
-        self.pseudo_rebuild_edit.setPlaceholderText("Approximate pseudo-C generated from ASM appears here. You can edit it before analysis.")
+        self.pseudo_rebuild_edit.setPlaceholderText("Conservative pseudo-C appears here. It remains editable and never renames the IDB.")
 
         code_font = QtGui.QFont("Consolas")
         code_font.setStyleHint(QtGui.QFont.Monospace)
         self.pseudo_rebuild_asm_edit.setFont(code_font)
         self.pseudo_rebuild_edit.setFont(code_font)
+        self.pseudocode_highlighter = PseudocodeHighlighter(self.pseudo_rebuild_edit.document())
         asm_layout.addWidget(asm_label)
         asm_layout.addWidget(self.pseudo_rebuild_asm_edit, 1)
         pseudo_layout.addWidget(pseudo_label)
@@ -1295,9 +1299,8 @@ class MainWidget(QtWidgets.QWidget):
 
         self.provider_combo = QtWidgets.QComboBox()
         self.provider_combo.addItem("Local / Ollama", "local")
-        self.provider_combo.addItem("Gemini hosted", "gemini")
-        self.provider_combo.setToolTip("Choose whether analysis uses your local OpenAI-compatible server or Google's hosted Gemini API.")
-        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        self.provider_combo.setEnabled(False)
+        self.provider_combo.setToolTip("Pseudocode-only mode always uses the local OpenAI-compatible endpoint.")
         self.base_url_edit = QtWidgets.QLineEdit()
         self.model_preset_combo = QtWidgets.QComboBox()
         self.model_edit = QtWidgets.QLineEdit()
@@ -1307,79 +1310,38 @@ class MainWidget(QtWidgets.QWidget):
         self.temp_spin.setRange(0.0, 2.0)
         self.temp_spin.setSingleStep(0.05)
         self.temp_spin.setDecimals(2)
+        self.temp_spin.setEnabled(False)
+        self.temp_spin.setToolTip("Mechanical translation is locked to temperature 0 for repeatability.")
         self.timeout_spin = QtWidgets.QSpinBox()
         self.timeout_spin.setRange(5, 600)
         self.analysis_timeout_spin = QtWidgets.QSpinBox()
         self.analysis_timeout_spin.setRange(15, 300)
         self.analysis_timeout_spin.setSuffix(" sec")
-        self.analysis_timeout_spin.setToolTip("Timeout for real analyses. If reached, the plugin falls back to local semantic cues instead of staying stuck.")
-        self.analysis_profile_combo = QtWidgets.QComboBox()
-        self.analysis_profile_combo.addItems(list(ANALYSIS_PROFILES))
-        self.analysis_profile_combo.setToolTip("Switch Monstey's priorities: game trainer/modding triage or defensive Windows driver IOCTL audit.")
-        self.analysis_depth_combo = QtWidgets.QComboBox()
-        self.analysis_depth_combo.addItems(["Fast", "Balanced", "Deep"])
-        self.analysis_depth_combo.setToolTip(
-            "Fast skips XREF expansion and uses tight prompt/token budgets. Balanced restores limited expansion. Deep is slower but richer."
-        )
-        self.agent_mode_combo = QtWidgets.QComboBox()
-        self.agent_mode_combo.addItems(["Single", "Duo", "Council"])
-        self.agent_mode_combo.setToolTip(
-            "Single uses one analyst pass. Duo adds a shared local Evidence Pack. Council adds context scouts for XREF/caller/callee/string evidence, then keeps the solo analyst as final source."
-        )
+        self.analysis_timeout_spin.setToolTip("Maximum time for each bounded ASM translation chunk.")
         self.max_analysis_tokens_spin = QtWidgets.QSpinBox()
         self.max_analysis_tokens_spin.setRange(600, 5000)
         self.max_analysis_tokens_spin.setSingleStep(100)
-        self.max_analysis_tokens_spin.setToolTip("Upper bound for analysis JSON response tokens. Fast mode caps this internally.")
+        self.max_analysis_tokens_spin.setToolTip("Upper bound for each local pseudo-C chunk response.")
         self.max_asm_spin = QtWidgets.QSpinBox()
         self.max_asm_spin.setRange(40, 2000)
+        self.max_asm_spin.setToolTip("Maximum IDA instructions captured from the selected/focused region.")
         self.max_pseudo_spin = QtWidgets.QSpinBox()
         self.max_pseudo_spin.setRange(2000, 80000)
-        self.max_decompile_instr_spin = QtWidgets.QSpinBox()
-        self.max_decompile_instr_spin.setRange(80, 10000)
-        self.max_decompile_instr_spin.setToolTip("Functions above this instruction budget skip Hex-Rays and use bounded ASM context.")
-        self.max_decompile_bytes_spin = QtWidgets.QSpinBox()
-        self.max_decompile_bytes_spin.setRange(1024, 1048576)
-        self.max_decompile_bytes_spin.setSingleStep(1024)
-        self.max_decompile_bytes_spin.setToolTip("Functions above this byte budget skip Hex-Rays to avoid very slow decompile attempts.")
-        self.max_xref_items_spin = QtWidgets.QSpinBox()
-        self.max_xref_items_spin.setRange(8, 300)
-        self.max_xref_expansion_spin = QtWidgets.QSpinBox()
-        self.max_xref_expansion_spin.setRange(0, 40)
-        self.engine_combo = QtWidgets.QComboBox()
-        self.engine_combo.addItems(profile_names())
-        self.auto_rename_check = QtWidgets.QCheckBox("Rename valid suggested functions automatically")
-        self.auto_rename_check.setToolTip("After each successful analysis, apply suggested_function_name if it passes local validation.")
-        self.auto_comment_check = QtWidgets.QCheckBox("Apply AI comments and colors automatically")
-        self.auto_comment_check.setToolTip("After each successful analysis, write bounded AI comments and evidence colors into IDA.")
-        self.verbal_summary_popup_check = QtWidgets.QCheckBox("Show simple verbal summary after each analysis")
-        self.verbal_summary_popup_check.setToolTip("Opens a small plain-language explanation popup after analysis. It does not call the LLM again.")
-        self.verbal_summary_language_combo = QtWidgets.QComboBox()
-        self.verbal_summary_language_combo.addItems(["English", "French"])
-        self.verbal_summary_language_combo.setToolTip("Default is English. French gives a plain translated version of the same summary.")
-        self.game_research_check = QtWidgets.QCheckBox("Use minimal cached online lookup")
-        self.game_research_check.setToolTip("Uses the process/dump name and IDB strings to fetch a small cached context.")
-        self.global_string_scan_check = QtWidgets.QCheckBox("Scan global IDB strings for process hints")
-        self.global_string_scan_check.setToolTip("Can trigger IDA 'Generating a list of strings' on large dumps. Leave off for faster analysis.")
-        self.auto_toolchain_check = QtWidgets.QCheckBox("Auto sidecar scouts when useful")
-        self.auto_toolchain_check.setToolTip("During LLM analysis, automatically run bounded sidecar scouts when ASM/obfuscation/file evidence suggests they are useful.")
-        self.game_research_ttl_spin = QtWidgets.QSpinBox()
-        self.game_research_ttl_spin.setRange(1, 90)
-        self.game_research_ttl_spin.setSuffix(" days")
 
         self.model_preset_combo.currentIndexChanged.connect(self._on_model_preset_changed)
-        self.model_preset_combo.setToolTip("Deep is best for hard reverse engineering. Balanced/Fast are useful for quick passes.")
-        self.base_url_edit.setToolTip("Gemini OpenAI-compatible endpoint defaults to https://generativelanguage.googleapis.com/v1beta/openai")
-        self.api_key_edit.setToolTip("Local usually uses 'ollama'. Gemini needs a Gemini API key from Google AI Studio.")
+        self.model_preset_combo.setToolTip("Choose the local coder model used for mechanical translation.")
+        self.base_url_edit.setToolTip("Local OpenAI-compatible endpoint, usually Ollama at 127.0.0.1:11434/v1.")
+        self.api_key_edit.setToolTip("Ollama normally accepts the placeholder value 'ollama'.")
 
-        layout.addRow("", self._subsection_label("LLM"))
-        layout.addRow("Provider", self.provider_combo)
+        layout.addRow("", self._subsection_label("Local Pseudocode Model"))
+        layout.addRow("Runtime", self.provider_combo)
         layout.addRow("Base URL", self.base_url_edit)
         layout.addRow("Model preset", self.model_preset_combo)
         layout.addRow("Model", self.model_edit)
         layout.addRow("API key", self.api_key_edit)
         layout.addRow("Temperature", self.temp_spin)
         layout.addRow("Timeout seconds", self.timeout_spin)
-        layout.addRow("Analysis timeout", self.analysis_timeout_spin)
+        layout.addRow("Chunk timeout", self.analysis_timeout_spin)
         self.llm_detail_label = QtWidgets.QLabel("")
         self.llm_detail_label.setTextFormat(QtCore.Qt.PlainText)
         self.llm_detail_label.setWordWrap(True)
@@ -1387,30 +1349,18 @@ class MainWidget(QtWidgets.QWidget):
         self.llm_detail_label.setStyleSheet("color:#9bd7ff; padding:4px 0;")
         layout.addRow("LLM detail", self.llm_detail_label)
 
-        layout.addRow("", self._subsection_label("Context Budget"))
-        layout.addRow("Analysis profile", self.analysis_profile_combo)
-        layout.addRow("Analysis speed", self.analysis_depth_combo)
-        layout.addRow("Agent mode", self.agent_mode_combo)
-        layout.addRow("Max answer tokens", self.max_analysis_tokens_spin)
+        layout.addRow("", self._subsection_label("Translation Budget"))
+        layout.addRow("Max chunk tokens", self.max_analysis_tokens_spin)
         layout.addRow("Max ASM lines", self.max_asm_spin)
         layout.addRow("Max pseudocode chars", self.max_pseudo_spin)
-        layout.addRow("Max decompile instructions", self.max_decompile_instr_spin)
-        layout.addRow("Max decompile bytes", self.max_decompile_bytes_spin)
-        layout.addRow("Max XREF items", self.max_xref_items_spin)
-        layout.addRow("Max XREF expansions", self.max_xref_expansion_spin)
 
-        layout.addRow("", self._subsection_label("Reverse Context"))
-        layout.addRow("Engine profile", self.engine_combo)
-        layout.addRow("Process lookup", self.game_research_check)
-        layout.addRow("Global strings", self.global_string_scan_check)
-        layout.addRow("Sidecar scouts", self.auto_toolchain_check)
-        layout.addRow("Lookup cache TTL", self.game_research_ttl_spin)
-
-        layout.addRow("", self._subsection_label("Automation"))
-        layout.addRow("Auto rename", self.auto_rename_check)
-        layout.addRow("Auto comments/colors", self.auto_comment_check)
-        layout.addRow("Verbal popup", self.verbal_summary_popup_check)
-        layout.addRow("Popup language", self.verbal_summary_language_combo)
+        policy = QtWidgets.QLabel(
+            "Mechanical ASM translation only. Semantic function analysis, XREF council, "
+            "automatic comments, summaries and renaming are disabled."
+        )
+        policy.setWordWrap(True)
+        policy.setStyleSheet("color:#98f0df; padding:7px; background:#181d22; border:1px solid #303943;")
+        layout.addRow("Mode", policy)
 
         self.config_path_label = QtWidgets.QLabel(config_path())
         self.config_path_label.setTextFormat(QtCore.Qt.PlainText)
@@ -1474,38 +1424,23 @@ class MainWidget(QtWidgets.QWidget):
 
     def _load_settings_into_ui(self) -> None:
         self._settings_loading = True
-        self.visible_provider = self.cfg.provider
-        idx_provider = self.provider_combo.findData(self.cfg.provider)
-        self.provider_combo.setCurrentIndex(idx_provider if idx_provider >= 0 else 0)
-        self._set_provider_fields(self.visible_provider)
+        self.cfg.provider = "local"
+        self.cfg.auto_rename_after_analysis = False
+        self.cfg.auto_comment_after_analysis = False
+        self.cfg.auto_toolchain_scouts = False
+        self.cfg.show_verbal_summary_popup = False
+        self.cfg.enable_game_research = False
+        self.cfg.agent_mode = "Single"
+        self.visible_provider = "local"
+        self.provider_combo.setCurrentIndex(0)
+        self._set_provider_fields("local")
         self._settings_loading = False
-        self.temp_spin.setValue(float(self.cfg.temperature))
+        self.temp_spin.setValue(0.0)
         self.timeout_spin.setValue(int(self.cfg.timeout_seconds))
         self.analysis_timeout_spin.setValue(int(self.cfg.analysis_timeout_seconds))
-        idx_profile = self.analysis_profile_combo.findText(getattr(self.cfg, "analysis_profile", "Trainer / Modding"))
-        self.analysis_profile_combo.setCurrentIndex(idx_profile if idx_profile >= 0 else 0)
-        idx_depth = self.analysis_depth_combo.findText(self.cfg.analysis_depth)
-        self.analysis_depth_combo.setCurrentIndex(idx_depth if idx_depth >= 0 else 0)
-        idx_agent = self.agent_mode_combo.findText(getattr(self.cfg, "agent_mode", "Single"))
-        self.agent_mode_combo.setCurrentIndex(idx_agent if idx_agent >= 0 else 0)
         self.max_analysis_tokens_spin.setValue(int(self.cfg.max_analysis_tokens))
         self.max_asm_spin.setValue(int(self.cfg.max_asm_lines))
         self.max_pseudo_spin.setValue(int(self.cfg.max_pseudocode_chars))
-        self.max_decompile_instr_spin.setValue(int(self.cfg.max_decompile_instructions))
-        self.max_decompile_bytes_spin.setValue(int(self.cfg.max_decompile_bytes))
-        self.max_xref_items_spin.setValue(int(self.cfg.max_xref_items))
-        self.max_xref_expansion_spin.setValue(int(self.cfg.max_xref_expansion_items))
-        self.auto_rename_check.setChecked(bool(self.cfg.auto_rename_after_analysis))
-        self.auto_comment_check.setChecked(bool(self.cfg.auto_comment_after_analysis))
-        self.verbal_summary_popup_check.setChecked(bool(getattr(self.cfg, "show_verbal_summary_popup", True)))
-        idx_lang = self.verbal_summary_language_combo.findText(str(getattr(self.cfg, "verbal_summary_language", "English")))
-        self.verbal_summary_language_combo.setCurrentIndex(idx_lang if idx_lang >= 0 else 0)
-        self.game_research_check.setChecked(bool(self.cfg.enable_game_research))
-        self.global_string_scan_check.setChecked(bool(self.cfg.enable_global_string_scan))
-        self.auto_toolchain_check.setChecked(bool(getattr(self.cfg, "auto_toolchain_scouts", True)))
-        self.game_research_ttl_spin.setValue(int(self.cfg.game_research_ttl_days))
-        idx = self.engine_combo.findText(self.cfg.engine_profile)
-        self.engine_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._update_automation_label()
 
     def _on_provider_changed(self) -> None:
@@ -1537,29 +1472,22 @@ class MainWidget(QtWidgets.QWidget):
         self._store_visible_provider_fields()
         data = self.cfg.to_dict()
         data.update({
-            "provider": str(self.provider_combo.currentData() or self.visible_provider or "local"),
-            "temperature": float(self.temp_spin.value()),
+            "provider": "local",
+            "temperature": 0.0,
             "timeout_seconds": int(self.timeout_spin.value()),
             "analysis_timeout_seconds": int(self.analysis_timeout_spin.value()),
-            "analysis_profile": self.analysis_profile_combo.currentText(),
-            "engine_profile": self.engine_combo.currentText(),
-            "analysis_depth": self.analysis_depth_combo.currentText(),
-            "agent_mode": self.agent_mode_combo.currentText(),
+            "analysis_depth": "Fast",
+            "agent_mode": "Single",
             "max_analysis_tokens": int(self.max_analysis_tokens_spin.value()),
             "max_asm_lines": int(self.max_asm_spin.value()),
             "max_pseudocode_chars": int(self.max_pseudo_spin.value()),
-            "max_decompile_instructions": int(self.max_decompile_instr_spin.value()),
-            "max_decompile_bytes": int(self.max_decompile_bytes_spin.value()),
-            "max_xref_items": int(self.max_xref_items_spin.value()),
-            "max_xref_expansion_items": int(self.max_xref_expansion_spin.value()),
-            "auto_rename_after_analysis": bool(self.auto_rename_check.isChecked()),
-            "auto_comment_after_analysis": bool(self.auto_comment_check.isChecked()),
-            "auto_toolchain_scouts": bool(self.auto_toolchain_check.isChecked()),
-            "show_verbal_summary_popup": bool(self.verbal_summary_popup_check.isChecked()),
-            "verbal_summary_language": self.verbal_summary_language_combo.currentText(),
-            "enable_game_research": bool(self.game_research_check.isChecked()),
-            "enable_global_string_scan": bool(self.global_string_scan_check.isChecked()),
-            "game_research_ttl_days": int(self.game_research_ttl_spin.value()),
+            "max_xref_expansion_items": 0,
+            "auto_rename_after_analysis": False,
+            "auto_comment_after_analysis": False,
+            "auto_toolchain_scouts": False,
+            "show_verbal_summary_popup": False,
+            "enable_game_research": False,
+            "enable_global_string_scan": False,
         })
         return PluginConfig.from_dict(data)
 
@@ -1570,22 +1498,8 @@ class MainWidget(QtWidgets.QWidget):
         self._set_status("Settings saved", ok=True)
 
     def _update_automation_label(self) -> None:
-        bits = []
-        if bool(getattr(self.cfg, "auto_rename_after_analysis", True)):
-            bits.append("rename")
-        if bool(getattr(self.cfg, "auto_comment_after_analysis", True)):
-            bits.append("comments")
-        if bool(getattr(self.cfg, "show_verbal_summary_popup", True)):
-            bits.append("plain summary")
-        provider = "Gemini" if getattr(self.cfg, "provider", "local") == "gemini" else "Local"
-        text = "LLM: %s | Agents: %s | Auto: %s" % (
-            provider,
-            "%s/%s" % (getattr(self.cfg, "agent_mode", "Single"), getattr(self.cfg, "analysis_profile", "Trainer / Modding")),
-            ", ".join(bits) if bits else "off",
-        )
-        color = "#9af2b2" if bits else "#ffb3a7"
-        self.automation_label.setText(text)
-        self.automation_label.setStyleSheet("color:%s; font-weight:600;" % color)
+        self.automation_label.setText("LLM: Local | ASM -> Pseudocode | Rename: off")
+        self.automation_label.setStyleSheet("color:#9af2b2; font-weight:600;")
 
     def _current_database(self) -> Dict[str, Any]:
         if self.current_context and self.current_context.get("database"):
@@ -2001,6 +1915,9 @@ class MainWidget(QtWidgets.QWidget):
             "testing llm",
             "action chat",
             "pseudo diff ai",
+            "pseudocode worker",
+            "translating chunk",
+            "translated by local llm",
             "provider timeout threshold",
         )
         if any(part in low for part in noisy):
@@ -2289,69 +2206,44 @@ class MainWidget(QtWidgets.QWidget):
         return changed
 
     def _set_busy(self, busy: bool) -> None:
-        for widget in (
-            self.btn_analyze_func,
-            self.btn_analyze_asm,
-            self.btn_rebuild_pseudo,
-            self.btn_quick_local,
-            self.btn_preview_focus,
-            self.btn_test_llm,
-            self.btn_pseudo_rebuild_capture,
-            self.btn_pseudo_rebuild_analyze,
-            self.btn_pseudo_rebuild_local,
-            self.btn_pseudo_rebuild_copy,
-            self.btn_save_settings,
-            self.btn_send_action,
-            self.btn_save_dump_context,
-            self.btn_reload_dump_context,
-            self.btn_seed_feedback,
-            self.btn_save_feedback,
-            self.btn_clear_feedback,
-            self.btn_pseudodiff_local,
-            self.btn_pseudodiff_ai,
-            self.btn_pseudodiff_clear,
-            self.btn_save_external_evidence,
-            self.btn_reload_external_evidence,
-            self.btn_import_external_evidence,
-            self.btn_template_external_evidence,
-            self.btn_preview_external_evidence,
-            self.btn_import_integration,
-            self.btn_template_integration,
-            self.btn_preview_integration,
-            self.btn_push_integration,
-            self.btn_structure_scout,
-            self.btn_signature_scout,
-            self.btn_all_static_scouts,
-            self.btn_toolchain_check,
-            self.btn_obfuscation_scout,
-            self.btn_toolchain_scouts,
-        ):
-            widget.setEnabled(not busy)
-        self.btn_refresh_map.setEnabled(not busy)
+        names = (
+            "btn_convert_pseudo",
+            "btn_preview_focus",
+            "btn_test_llm",
+            "btn_pseudo_rebuild_generate",
+            "btn_pseudo_rebuild_local",
+            "btn_pseudo_rebuild_copy",
+            "btn_save_settings",
+            "btn_save_dump_context",
+            "btn_reload_dump_context",
+            "btn_pseudodiff_local",
+            "btn_pseudodiff_ai",
+            "btn_pseudodiff_clear",
+            "btn_save_external_evidence",
+            "btn_reload_external_evidence",
+            "btn_import_external_evidence",
+            "btn_template_external_evidence",
+            "btn_preview_external_evidence",
+            "btn_import_integration",
+            "btn_template_integration",
+            "btn_preview_integration",
+            "btn_push_integration",
+            "btn_structure_scout",
+            "btn_signature_scout",
+            "btn_all_static_scouts",
+            "btn_toolchain_check",
+            "btn_obfuscation_scout",
+            "btn_toolchain_scouts",
+            "btn_refresh_map",
+        )
+        for name in names:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not busy)
         if not busy:
-            has_rebuild = bool(self.rebuild_result and self.pseudo_rebuild_edit.toPlainText().strip())
-            self.btn_pseudo_rebuild_analyze.setEnabled(has_rebuild)
-            self.btn_pseudo_rebuild_local.setEnabled(has_rebuild)
-            self.btn_pseudo_rebuild_copy.setEnabled(has_rebuild)
-        if busy:
-            self.btn_apply_name.setEnabled(False)
-            self.btn_apply_comments.setEnabled(False)
-            self.btn_trainer_radar.setEnabled(False)
-            self.btn_call_returns.setEnabled(False)
-            self.btn_hook_modify.setEnabled(False)
-        else:
-            can_experiment = bool(self.current_analysis and self.current_context and self.current_context.get("has_function"))
-            valid_name = validate_function_name(self.current_analysis.get("suggested_function_name")) if self.current_analysis else ""
-            self.btn_apply_name.setEnabled(bool(valid_name))
-            self.btn_apply_comments.setEnabled(bool(self.current_analysis and (
-                self.current_analysis.get("comments")
-                or self.current_analysis.get("evidence")
-                or self.current_analysis.get("summary")
-            )))
-            self.btn_call_returns.setEnabled(can_experiment)
-            self.btn_hook_modify.setEnabled(can_experiment)
-            self._refresh_decision_radar_button()
-            self.btn_send_action.setEnabled(bool(can_experiment and self.current_action_kind))
+            self.btn_pseudo_rebuild_copy.setEnabled(
+                bool(self.rebuild_result and self.pseudo_rebuild_edit.toPlainText().strip())
+            )
 
     def _ensure_debug_trace(self) -> DebugTraceDialog:
         if self.debug_dialog is None:
@@ -2845,32 +2737,131 @@ class MainWidget(QtWidgets.QWidget):
     def _preview_focus(self) -> None:
         snap = navigation_snapshot()
         focus = preferred_focus_ea(snap)
-        self.raw_edit.setPlainText(json.dumps({"preferred_focus": focus, "navigation": snap}, indent=2, sort_keys=True))
+        self.pseudo_rebuild_asm_edit.setPlainText(
+            json.dumps({"preferred_focus": focus, "navigation": snap}, indent=2, sort_keys=True)
+        )
+        self.pseudo_rebuild_status_label.setText(
+            "Focus preview: %s %s"
+            % (str(focus.get("source") or "unknown"), str(focus.get("ea") or "none"))
+        )
         self._set_status("Focus preview ready", ok=True)
-        self.tabs.setCurrentWidget(self.tabs.widget(0))
+        self.tabs.setCurrentWidget(self.pseudo_rebuild_tab)
+
+    def _collect_translation_context(self) -> Dict[str, Any]:
+        self._save_settings_from_ui()
+        return collect_context(
+            force_asm=True,
+            cfg=self.cfg,
+            translation_only=True,
+        )
+
+    def _generate_pseudocode_with_llm(self) -> None:
+        worker = getattr(self, "pseudocode_worker", None)
+        if worker is not None and worker.isRunning():
+            self._set_status("Local pseudocode conversion is already running", ok=False)
+            return
+
+        self._set_status("Capturing bounded ASM from IDA...", ok=True)
+        self.pseudo_rebuild_conf_label.setText("Capturing")
+        self.pseudo_rebuild_conf_label.setStyleSheet("color:#ffd58a; font-weight:700;")
+        self.pseudo_rebuild_warning_label.setText("")
+        self.tabs.setCurrentWidget(self.pseudo_rebuild_tab)
+        try:
+            QtWidgets.QApplication.processEvents()
+            ctx = self._collect_translation_context()
+            draft = reconstruct_pseudocode_from_context(ctx)
+        except Exception as exc:
+            self._on_pseudocode_failed(str(exc))
+            return
+
+        self.rebuild_context = ctx
+        self.rebuild_result = draft
+        self.current_context = ctx
+        self.pseudo_rebuild_asm_edit.setPlainText(render_asm_source(ctx))
+        self.pseudo_rebuild_edit.setPlainText(str(draft.get("pseudo") or ""))
+        self._update_game_label(ctx)
+        source_start = ctx.get("start_ea") or ctx.get("current_ea") or "-"
+        source_end = ctx.get("end_ea") or "-"
+        self.pseudo_rebuild_status_label.setText(
+            "Source %s - %s | %d instructions | translating mechanically"
+            % (source_start, source_end, len(ctx.get("assembly") or []))
+        )
+        self.pseudo_rebuild_conf_label.setText("Local LLM")
+        self._set_busy(True)
+        self._set_status("Translating ASM with the local LLM...", ok=True)
+
+        self.pseudocode_worker = PseudocodeWorker(self.cfg, ctx, self)
+        self.pseudocode_worker.progress.connect(self._on_pseudocode_progress)
+        self.pseudocode_worker.succeeded.connect(self._on_pseudocode_ready)
+        self.pseudocode_worker.failed.connect(self._on_pseudocode_failed)
+        self.pseudocode_worker.finished.connect(lambda: self._set_busy(False))
+        self.pseudocode_worker.start()
+
+    def _on_pseudocode_progress(self, message: str) -> None:
+        text = sanitize_text(message, max_chars=500, collapse_ws=True)
+        self.pseudo_rebuild_warning_label.setText(text)
+        self._set_status(text, ok=True)
+
+    def _on_pseudocode_ready(self, result: Dict[str, Any], raw: str) -> None:
+        self.rebuild_result = dict(result or {})
+        pseudo = str(self.rebuild_result.get("pseudo") or "")
+        max_chars = max(2000, int(getattr(self.cfg, "max_pseudocode_chars", 6500)))
+        if len(pseudo) > max_chars:
+            pseudo = pseudo[:max_chars].rstrip() + "\n/* display truncated by configured pseudocode budget */"
+            self.rebuild_result["pseudo"] = pseudo
+            warnings = list(self.rebuild_result.get("warnings") or [])
+            warnings.append("Display truncated to %d characters." % max_chars)
+            self.rebuild_result["warnings"] = warnings
+        self.pseudo_rebuild_edit.setPlainText(pseudo)
+
+        chunks = int(self.rebuild_result.get("chunk_count") or 0)
+        llm_chunks = int(self.rebuild_result.get("llm_chunk_count") or 0)
+        fallback_chunks = int(self.rebuild_result.get("fallback_chunk_count") or 0)
+        self.pseudo_rebuild_status_label.setText(
+            "Source %s - %s | %d instructions | chunks %d | local LLM %d | fallback %d"
+            % (
+                self.rebuild_result.get("source_start") or "-",
+                self.rebuild_result.get("source_end") or "-",
+                int(self.rebuild_result.get("instruction_count") or 0),
+                chunks,
+                llm_chunks,
+                fallback_chunks,
+            )
+        )
+        clean = fallback_chunks == 0 and llm_chunks > 0
+        self.pseudo_rebuild_conf_label.setText("LLM %d/%d" % (llm_chunks, chunks))
+        self.pseudo_rebuild_conf_label.setStyleSheet(
+            "color:%s; font-weight:700;" % ("#9af2b2" if clean else "#ffd58a")
+        )
+        warnings = self.rebuild_result.get("warnings") or []
+        self.pseudo_rebuild_warning_label.setText(" | ".join(str(item) for item in warnings[:4]))
+        self.btn_pseudo_rebuild_copy.setEnabled(bool(pseudo.strip()))
+        self.tabs.setCurrentWidget(self.pseudo_rebuild_tab)
+        self._set_status(
+            "Pseudocode ready | local LLM %d/%d | deterministic fallback %d"
+            % (llm_chunks, chunks, fallback_chunks),
+            ok=bool(pseudo.strip()),
+        )
+
+    def _on_pseudocode_failed(self, message: str) -> None:
+        self.pseudo_rebuild_status_label.setText("Pseudocode conversion failed")
+        self.pseudo_rebuild_conf_label.setText("Error")
+        self.pseudo_rebuild_conf_label.setStyleSheet("color:#ff9f9f; font-weight:700;")
+        self.pseudo_rebuild_warning_label.setText(str(message))
+        self._set_status("Pseudocode conversion failed: %s" % str(message), ok=False)
+        self._set_busy(False)
 
     def _capture_asm_reconstruction(self) -> None:
-        self._save_settings_from_ui()
-        self._set_status("Capturing ASM for pseudo rebuild...", ok=True)
+        self._set_status("Building deterministic pseudocode fallback...", ok=True)
         try:
             QtWidgets.QApplication.processEvents()
         except Exception:
             pass
         try:
-            ctx = collect_context(force_asm=True, cfg=self.cfg)
+            ctx = self._collect_translation_context()
             result = reconstruct_pseudocode_from_context(ctx)
         except Exception as exc:
-            self._set_status("Pseudo rebuild capture failed", ok=False)
-            self.pseudo_rebuild_status_label.setText("Pseudo rebuild capture failed")
-            self.pseudo_rebuild_conf_label.setText("Error")
-            self.pseudo_rebuild_conf_label.setStyleSheet("color:#ff9f9f; font-weight:700;")
-            self.pseudo_rebuild_warning_label.setText(str(exc))
-            self.pseudo_rebuild_asm_edit.setPlainText("")
-            self.pseudo_rebuild_edit.setPlainText("")
-            self.btn_pseudo_rebuild_analyze.setEnabled(False)
-            self.btn_pseudo_rebuild_local.setEnabled(False)
-            self.btn_pseudo_rebuild_copy.setEnabled(False)
-            info("Pseudo rebuild capture failed: %s" % exc)
+            self._on_pseudocode_failed(str(exc))
             return
 
         self.rebuild_context = ctx
@@ -2883,7 +2874,6 @@ class MainWidget(QtWidgets.QWidget):
         asm_text = render_asm_source(ctx)
         pseudo = str(result.get("pseudo") or "")
         warnings = result.get("warnings") or []
-        confidence = float(result.get("confidence") or 0.0)
         source_start = result.get("source_start") or ctx.get("start_ea") or ctx.get("current_ea") or "-"
         source_end = result.get("source_end") or ctx.get("end_ea") or "-"
         translated = int(result.get("translated_instruction_count") or 0)
@@ -2892,22 +2882,18 @@ class MainWidget(QtWidgets.QWidget):
         self.pseudo_rebuild_asm_edit.setPlainText(asm_text)
         self.pseudo_rebuild_edit.setPlainText(pseudo)
         self.pseudo_rebuild_status_label.setText(
-            "Source %s - %s | %s | %d/%d instructions translated"
-            % (source_start, source_end, ctx.get("region_kind") or ctx.get("mode") or "-", translated, total)
+            "Source %s - %s | deterministic fallback | %d/%d instructions translated"
+            % (source_start, source_end, translated, total)
         )
-        color = "#9af2b2" if confidence >= 0.48 else "#ffd58a" if confidence >= 0.28 else "#ff9f9f"
-        self.pseudo_rebuild_conf_label.setStyleSheet("color:%s; font-weight:700;" % color)
-        self.pseudo_rebuild_conf_label.setText("Approx %.2f" % confidence)
+        self.pseudo_rebuild_conf_label.setStyleSheet("color:#ffd58a; font-weight:700;")
+        self.pseudo_rebuild_conf_label.setText("Fallback")
         self.pseudo_rebuild_warning_label.setText(" | ".join(str(item) for item in warnings[:4]))
         has_pseudo = bool(pseudo.strip())
-        self.btn_pseudo_rebuild_analyze.setEnabled(has_pseudo)
-        self.btn_pseudo_rebuild_local.setEnabled(has_pseudo)
         self.btn_pseudo_rebuild_copy.setEnabled(has_pseudo)
         self.tabs.setCurrentWidget(self.pseudo_rebuild_tab)
-        self._refresh_context_label(ctx)
-        self._set_status("Pseudo rebuild ready" if has_pseudo else "Pseudo rebuild produced no code", ok=has_pseudo)
+        self._set_status("Deterministic pseudocode ready" if has_pseudo else "Fallback produced no code", ok=has_pseudo)
         try:
-            self.toast.show_message("Pseudo rebuild ready" if has_pseudo else "No pseudocode generated", ok=has_pseudo)
+            self.toast.show_message("Pseudocode fallback ready" if has_pseudo else "No pseudocode generated", ok=has_pseudo)
         except Exception:
             pass
 
@@ -2924,25 +2910,10 @@ class MainWidget(QtWidgets.QWidget):
             pass
 
     def _analyze_reconstructed_pseudocode(self, local_only: bool = False) -> None:
-        if not self.rebuild_context or not self.rebuild_result:
+        if local_only:
             self._capture_asm_reconstruction()
-        if not self.rebuild_context or not self.rebuild_result:
-            return
-        pseudo = self.pseudo_rebuild_edit.toPlainText()
-        if not pseudo.strip():
-            self._set_status("Generate or paste pseudocode first", ok=False)
-            return
-        reconstruction = dict(self.rebuild_result)
-        reconstruction["pseudo"] = pseudo
-        reconstruction["lines"] = pseudo.splitlines()
-        reconstruction["line_count"] = len(reconstruction["lines"])
-        ctx = attach_reconstruction_to_context(self.rebuild_context, reconstruction)
-        self._start_analysis(
-            force_asm=True,
-            local_only=local_only,
-            prepared_context=ctx,
-            run_label="reconstructed_pseudocode",
-        )
+        else:
+            self._generate_pseudocode_with_llm()
 
     def _test_llm(self) -> None:
         self._save_settings_from_ui()
@@ -2955,18 +2926,18 @@ class MainWidget(QtWidgets.QWidget):
         self.test_worker.start()
 
     def _on_test_ok(self, raw: str) -> None:
-        self._set_status("LLM connected", ok=True)
+        self._set_status("Local LLM connected", ok=True)
         self.llm_detail_label.setStyleSheet("color:#9af2b2; padding:4px 0;")
         self.llm_detail_label.setText(
             "Connected: %s / %s" % (self.cfg.active_provider_label(), self.cfg.active_model())
         )
-        self.raw_edit.setPlainText(raw)
+        self.pseudo_rebuild_warning_label.setText("Local LLM connection test passed.")
 
     def _on_test_failed(self, message: str) -> None:
-        self._set_status("LLM error", ok=False)
+        self._set_status("Local LLM error", ok=False)
         self.llm_detail_label.setStyleSheet("color:#ff9f9f; padding:4px 0;")
         self.llm_detail_label.setText(str(message)[:1600])
-        self.raw_edit.setPlainText(message)
+        self.pseudo_rebuild_warning_label.setText(str(message)[:1600])
         info(message)
 
     def _local_analysis_from_context(
@@ -3006,29 +2977,10 @@ class MainWidget(QtWidgets.QWidget):
         return analysis
 
     def _start_analysis_safely(self, force_asm: bool, local_only: bool = False) -> None:
-        try:
-            self._start_analysis(force_asm=force_asm, local_only=local_only)
-        except Exception as exc:
-            message = traceback.format_exc()
-            try:
-                self._stop_analysis_debug_timer()
-            except Exception:
-                pass
-            try:
-                self._set_busy(False)
-            except Exception:
-                pass
-            try:
-                self._set_status("Analysis launch error", ok=False)
-            except Exception:
-                pass
-            try:
-                self.summary_edit.setPlainText(message)
-                self.raw_edit.setPlainText(message)
-            except Exception:
-                pass
-            info("Analysis launch error: %s" % exc)
-            info(message)
+        if local_only:
+            self._capture_asm_reconstruction()
+        else:
+            self._generate_pseudocode_with_llm()
 
     def _start_analysis(
         self,
@@ -5169,7 +5121,7 @@ def analyze_focus(force_asm: bool = True) -> LocalGameAIForm:
     form = show_panel()
     widget = getattr(form, "widget", None)
     if widget is not None:
-        widget._start_analysis(force_asm=force_asm)
+        widget._generate_pseudocode_with_llm()
     return form
 
 
@@ -5187,9 +5139,10 @@ def _active_or_headless_widget() -> MainWidget:
 
 def analyze_focus_headless(force_asm: bool = True, force_rename: bool = False, local_only: bool = False) -> MainWidget:
     widget = _active_or_headless_widget()
-    widget.force_apply_name_once = bool(force_rename)
-    widget.force_summary_popup_once = True
-    widget._start_analysis_safely(force_asm=force_asm, local_only=local_only)
+    if local_only:
+        widget._capture_asm_reconstruction()
+    else:
+        widget._generate_pseudocode_with_llm()
     return widget
 
 
@@ -5197,5 +5150,5 @@ def reconstruct_focus_pseudocode() -> LocalGameAIForm:
     form = show_panel()
     widget = getattr(form, "widget", None)
     if widget is not None:
-        widget._capture_asm_reconstruction()
+        widget._generate_pseudocode_with_llm()
     return form

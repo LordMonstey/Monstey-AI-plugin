@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.0 - Pseudocode-only local mode
+
+- Replaced the exposed function-analysis workflow with bounded local ASM-to-pseudo-C translation.
+- Added small-context instruction chunking, strict code-only parsing and per-chunk deterministic fallback.
+- Removed Function analysis, Action Lab, Feedback, Review Queue, council/profile controls and semantic summary actions from the active UI.
+- Removed the right-click analysis and Analyze + Rename actions; one right-click pseudocode conversion action remains.
+- Forced local provider, Single mode, zero-temperature translation, and disabled web research, semantic sidecars, auto-comments, summary popups and rename through configuration normalization.
+- Added syntax coloring to the editable pseudo-C workspace and a dependency-free pseudocode-only regression test.
+
 ## v0.3.23 - Profile guardrails for game vs driver analysis
 
 ### Fixes

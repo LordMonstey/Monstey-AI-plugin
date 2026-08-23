@@ -8,53 +8,34 @@
 [![Windows](https://img.shields.io/badge/Windows-x86__64-ffd36a)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-white.svg)](LICENSE)
 
-Local-first AI assistant for IDA Pro + Hex-Rays, focused on game-modding reverse engineering and defensive driver IOCTL auditing.
+Local-LLM assembly-to-pseudocode workspace for IDA Pro and the red/non-decompilable regions Hex-Rays cannot convert.
 
-Monstey is built for the moment where raw decompiler output is not enough: red/non-decompilable regions, anonymous `sub_...` forests, dump-to-dump drift, XREF-heavy behavior, and trainer/modding triage. It keeps the analyst in IDA, follows the current focus, collects bounded evidence, then turns that into names, comments, hook experiments, and structure hypotheses.
+Version 0.5 deliberately has one AI responsibility: translate bounded assembly into conservative pseudo-C and display it in a dockable IDA workspace. It does not classify function behavior, produce plain-language function summaries, suggest names, rename IDB items, run an XREF council, or apply AI-generated annotations.
 
 ## Screenshots
 
 ![MonsteyAI-IDA-plugin running inside IDA with analysis and debug trace](docs/assets/monstey-ida-analysis-debug.png)
 
-## Why it is different
+## Current workflow
 
-- **Focus-aware IDA workflow:** mouse/cursor focus, focus lock, right-click analysis, red-region ASM fallback, and a visible AI focus indicator.
-- **ASM pseudo rebuild:** when Hex-Rays cannot produce pseudocode, Monstey can rebuild an approximate pseudo-C workspace from selected/focused ASM and analyze that with the original addresses as evidence.
-- **Static-first reverse context:** decompiler text, assembly, bytes, strings, XREFs, comments, data refs, external evidence, and per-process memory are joined before prompting.
-- **Optional analysis toolchain:** a separate sidecar can use Capstone, LIEF, YARA, Unicorn, Miasm, angr, and manually installed Triton without importing heavy libraries into IDAPython.
-- **Automatic sidecar scouts:** suspicious ASM/obfuscation contexts can trigger the right sidecar scout during analysis, before the Evidence Pack and LLM prompt are built.
-- **Profile switch:** choose `Trainer / Modding` or `Driver IOCTL` so Monstey changes analysis priorities instead of mixing workflows.
-- **Trainer/modding radar:** every trainer result answers what happens if you hook it, whether it is useful, what to log first, and what experiment to run next.
-- **Driver IOCTL radar:** defensive driver mode maps IOCTL selectors, request buffers, transfer methods, validation gates, and memory copy/map/process primitives before claiming a vulnerability.
-- **Evidence-specific trainer guidance:** vague hook text is filtered and rebuilt from concrete IDA cues such as output slots, offsets, reader widths, mode selectors, dirty masks, callers, strings, and bitwise operations.
-- **Plain-language popup:** after each analysis, a small EN-by-default popup explains what the function appears to do in normal words, with a French switch available.
-- **IDA symbiote actions:** Monstey can jump to the exact AI focus, jump from XREF report cards, highlight addresses, apply names/comments/colors, mark review points, and run right-click headless analyses directly in the IDB while you navigate.
-- **LordMonstey Made branding:** the panel opens with a short `LordMonstey Made That` signature animation and a permanent header badge.
-- **Pleasant workflow layer:** animated analysis pipeline, lightweight status toasts, and a persistent Review Queue make long LLM passes easier to follow.
-- **Local-first but provider-flexible:** Ollama/LM Studio/vLLM or Gemini hosted through an OpenAI-compatible API.
-- **Fast failure behavior:** semantic fallback, watchdogs, debug trace popup, and copyable diagnostics instead of silent five-minute hangs.
-- **Plug-and-play setup:** one setup command installs the plugin, configures local defaults, prepares the launcher, and can bootstrap Ollama.
+- **Focus-aware capture:** use an IDA selection when present, otherwise the focused function or a bounded segment window.
+- **One right-click action:** `MonsteyAI-Convert ASM/Red to Pseudocode` opens the panel and starts conversion.
+- **Small-context translation:** assembly is split into bounded chunks before being sent to the local OpenAI-compatible endpoint.
+- **Mechanical prompt:** the model must preserve addresses, calls, labels, memory widths and unknowns without claiming a function role.
+- **Independent fallback:** a malformed or timed-out chunk is replaced by deterministic pseudo-C without discarding successful chunks.
+- **IDA-native workspace:** captured ASM and editable, syntax-colored pseudo-C are displayed side by side in the dockable plugin panel.
+- **No rename:** automatic and manual AI rename are disabled.
+- **Other tools retained:** focus/navigation, Dump Context, Evidence Sources, Integrations, Pseudo Diff and Process Map remain available.
 
 Roadmap: [IDA Symbiote Roadmap](docs/SYMBIOTE_ROADMAP.md)
 
-## Analysis profiles
-
-`Settings > Analysis profile` controls the brain Monstey uses for the next analysis:
-
-- `Trainer / Modding`: game-focused triage, hook usefulness, values to log, modification surfaces, structure hypotheses, and trainer experiments.
-- `Driver IOCTL`: defensive Windows driver auditing, focused on IOCTL dispatch, `IoControlCode` switches, IRP/request buffers, transfer method hints, length/probe/access validation, and copy/map/process-memory primitives.
-
-Driver mode is designed for audit and lab validation. It reports evidence, validation gaps, and safe verification steps; it does not generate exploit payloads or bypass logic.
-
-Monstey applies a profile guard before prompting: if `Driver IOCTL` is selected while the loaded target and local cues do not look like a driver/IOCTL path, the current analysis is downgraded to `Trainer / Modding` and the debug trace explains why.
-
-Target for this MVP:
+## Runtime target
 
 - IDA v9.0.240925
 - IDAPython
 - PyQt5 / Qt5
-- Hex-Rays when available
-- Ollama, LM Studio, vLLM, any OpenAI-compatible local endpoint, or Gemini's hosted OpenAI-compatible API
+- Hex-Rays optional; this mode specifically covers regions it cannot decompile
+- Ollama, LM Studio, vLLM, or another local OpenAI-compatible endpoint
 
 ## Plug-and-play setup
 
@@ -132,7 +113,11 @@ Setup notes:
 - The launcher starts the local backend when possible, then opens IDA.
 - If IDAPython is not configured, run `idapyswitch.exe` from the IDA folder and restart IDA.
 
-## What works in sprint 1
+## Historical pre-0.5 reference
+
+The sections below describe capabilities from earlier analysis-oriented releases. They remain as migration/history reference but are not exposed by the 0.5 pseudocode-only UI. The authoritative current behavior is documented in **Current workflow** above.
+
+### What worked before 0.5
 
 - Dockable IDA panel.
 - Dark readable UI with color-coded evidence rows.
@@ -353,7 +338,9 @@ http://127.0.0.1:11434/v1
 
 You can also use LM Studio or vLLM as long as the server exposes an OpenAI-compatible `/chat/completions` endpoint.
 
-## Gemini hosted setup
+## Historical Gemini hosted setup (inactive in 0.5)
+
+Version 0.5 forces the local provider. This section is retained only for users maintaining an older release.
 
 The plugin can call Gemini through Google's OpenAI-compatible endpoint:
 
